@@ -2,8 +2,14 @@ package com.zhaochunqi.blebeacon;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import android.net.Uri;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
@@ -18,6 +24,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.zhaochunqi.blebeacon.UpdateChecker;
+
 /** One-screen control panel: start/stop the iBeacon advertisement. */
 public class MainActivity extends Activity {
     private static final int REQ_PERMS = 100;
@@ -25,6 +33,30 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView detail;
     private Button toggle;
+    private long pendingDownloadId = -1;
+    private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context ctx, Intent intent) {
+            if (!DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
+            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+            if (id != pendingDownloadId) return;
+            DownloadManager dm = (DownloadManager) ctx.getSystemService(DOWNLOAD_SERVICE);
+            DownloadManager.Query q = new DownloadManager.Query().setFilterById(id);
+            try (Cursor c = dm.query(q)) {
+                if (c == null || !c.moveToFirst()) return;
+                int status = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS));
+                if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                    Toast.makeText(ctx, "更新包下载失败", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                Uri uri = dm.getUriForDownloadedFile(id);
+                if (uri == null) return;
+                Intent install = new Intent(Intent.ACTION_VIEW);
+                install.setDataAndType(uri, "application/vnd.android.package-archive");
+                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(install);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -89,7 +121,60 @@ public class MainActivity extends Activity {
         });
         root.addView(battery);
 
+        Button checkUpdate = new Button(this);
+        checkUpdate.setText("检查更新");
+        checkUpdate.setOnClickListener(v -> UpdateChecker.checkAsync(this, true, this::onUpdateChecked));
+        root.addView(checkUpdate);
+
         setContentView(root);
+        registerReceiver(downloadReceiver, new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
+        if (UpdateChecker.shouldAutoCheck(this)) {
+            UpdateChecker.checkAsync(this, false, this::onUpdateChecked);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    private void onUpdateChecked(UpdateChecker.Result r) {
+        if (r == null) {
+            Toast.makeText(this, "检查更新失败（网络不可用）", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!r.newer) {
+            Toast.makeText(this, "已是最新版本 " + UpdateChecker.currentVersion(this), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("发现新版本 " + r.tag);
+        b.setMessage("当前版本 v" + UpdateChecker.currentVersion(this)
+                + "\n\n" + (r.notes == null ? "" : r.notes.substring(0, Math.min(r.notes.length(), 300))));
+        if (r.apkUrl != null && !r.apkUrl.isEmpty()) {
+            b.setPositiveButton("下载安装", (d, w) -> startDownload(r.apkUrl));
+        }
+        b.setNegativeButton("稍后", null);
+        b.setNeutralButton("打开 Release 页", (d, w) -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(r.htmlUrl))); }
+            catch (Exception ignored) {}
+        });
+        b.show();
+    }
+
+    private void startDownload(String apkUrl) {
+        try {
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
+            req.setTitle("BLE Beacon 更新");
+            req.setDescription(apkUrl.substring(apkUrl.lastIndexOf('/') + 1));
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            pendingDownloadId = dm.enqueue(req);
+            Toast.makeText(this, "开始下载，完成后请确认安装", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "下载失败，请打开 Release 页手动下载", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override

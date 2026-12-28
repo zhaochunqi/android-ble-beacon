@@ -54,3 +54,12 @@ app/src/main/java/com/zhaochunqi/blebeacon/BeaconService.java  foreground servic
 app/src/main/java/com/zhaochunqi/blebeacon/BootReceiver.java   restart after reboot (if it was on)
 scripts/build.sh                                               SDK-only APK build
 ```
+
+## Updates & logo
+
+- The app checks `https://api.github.com/repos/zhaochunqi/android-ble-beacon/releases/latest`
+  automatically once every 24 h (and via the `检查更新` button). If a newer tag is found it shows a
+  dialog with release notes and a `下载安装` button (DownloadManager + system install confirmation),
+  plus `打开 Release 页`. Network errors fail silently on background checks. Requires `INTERNET`.
+- Launcher icon: adaptive icon (`res/mipmap-anydpi-v26/ic_launcher.xml`) with a vector beacon glyph
+  (`res/drawable/ic_launcher_foreground.xml`) on blue `#2E5BFF`.
