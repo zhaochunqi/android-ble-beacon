@@ -33,6 +33,7 @@ public class BeaconService extends Service {
 
     static final String ACTION_START = "com.zhaochunqi.blebeacon.START";
     static final String ACTION_STOP = "com.zhaochunqi.blebeacon.STOP";
+    static final String ACTION_RESTART = "com.zhaochunqi.blebeacon.RESTART";
 
     // Fixed iBeacon identity. The Mac side matches manufacturer data prefix
     // "4c000215" + this UUID (32 hex chars, no dashes).
@@ -47,6 +48,13 @@ public class BeaconService extends Service {
 
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback callback;
+    private final android.os.Handler retryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable retryRunnable = new Runnable() {
+        @Override public void run() {
+            if (running && !advertising) startAdvertising();
+            if (running) retryHandler.postDelayed(this, 5000);
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -64,12 +72,18 @@ public class BeaconService extends Service {
 
         startInForeground();
         running = true;
-        if (!advertising) startAdvertising();
+        if (ACTION_RESTART.equals(action) || !advertising) {
+            stopAdvertising();
+            startAdvertising();
+        }
+        retryHandler.removeCallbacks(retryRunnable);
+        retryHandler.postDelayed(retryRunnable, 5000);
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        retryHandler.removeCallbacks(retryRunnable);
         stopAdvertising();
         running = false;
         super.onDestroy();
@@ -207,6 +221,15 @@ public class BeaconService extends Service {
 
     static void start(Context ctx) {
         Intent i = new Intent(ctx, BeaconService.class).setAction(ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) {
+            ctx.startForegroundService(i);
+        } else {
+            ctx.startService(i);
+        }
+    }
+
+    static void restart(Context ctx) {
+        Intent i = new Intent(ctx, BeaconService.class).setAction(ACTION_RESTART);
         if (Build.VERSION.SDK_INT >= 26) {
             ctx.startForegroundService(i);
         } else {
