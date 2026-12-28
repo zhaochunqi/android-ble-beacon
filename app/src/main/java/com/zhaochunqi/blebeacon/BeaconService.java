@@ -15,6 +15,7 @@ import android.bluetooth.le.AdvertiseSettings;
 import android.bluetooth.le.AdvertisingSet;
 import android.bluetooth.le.AdvertisingSetCallback;
 import android.bluetooth.le.AdvertisingSetParameters;
+import android.os.ParcelUuid;
 import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.Context;
 import android.content.Intent;
@@ -59,6 +60,9 @@ public class BeaconService extends Service {
     static final int MAJOR = 1;
     static final int MINOR = 1;
     static final int TX_POWER = -59; // dBm at 1 m, written as a signed byte into the payload
+    // Service-data UUID carrying the advertised name in the scan response. setIncludeDeviceName()
+    // always sends the system Bluetooth name, so a custom name has to travel as data instead.
+    static final UUID NAME_SERVICE_UUID = UUID.fromString("0000bea1-0000-1000-8000-00805f9b34fb");
 
     static volatile boolean running = false;
     static volatile boolean advertising = false;
@@ -375,7 +379,8 @@ public class BeaconService extends Service {
                         .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
                         .build();
                 AdvertiseData scanResponse = new AdvertiseData.Builder()
-                        .setIncludeDeviceName(true)
+                        .setIncludeDeviceName(false)
+                        .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
                         .build();
                 setCallback = new AdvertisingSetCallback() {
                     @Override
@@ -485,6 +490,16 @@ public class BeaconService extends Service {
         currentSet = null;
         advertiser = null;
         advertising = false;
+    }
+
+    /** UTF-8 bytes capped at maxBytes without splitting a multi-byte character. */
+    private static byte[] truncateUtf8(String s, int maxBytes) {
+        byte[] all = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (all.length <= maxBytes) return all;
+        int end = maxBytes;
+        // Back off continuation bytes (10xxxxxx) so the cut lands on a character boundary.
+        while (end > 0 && (all[end] & 0xC0) == 0x80) end--;
+        return java.util.Arrays.copyOf(all, end);
     }
 
     /** iBeacon manufacturer data: 02 15 + UUID(16) + major(2) + minor(2) + tx power(1). */
