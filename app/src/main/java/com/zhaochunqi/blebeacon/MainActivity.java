@@ -28,6 +28,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -51,6 +52,7 @@ public class MainActivity extends Activity {
     private TextView batteryStatus;
     private TextView batteryHint;
     private TextView updateHint;
+    private TextView nameHint;
     private View statusDot;
     private Button primary;
     private LinearLayout details;
@@ -146,6 +148,9 @@ public class MainActivity extends Activity {
         // rows card
         LinearLayout menuCard = cardLayout(CARD, BORDER, 18);
         menuCard.setPadding(dp(16), 0, dp(16), 0);
+        nameHint = label(BeaconService.advertisedName(this) + " ›", 13, ACCENT, false);
+        addRow(menuCard, label("广播名称（Mac 上显示）", 13, TEXT, false), nameHint, v -> showNameDialog());
+        divider(menuCard);
         batteryHint = label("去设置 ›", 13, ACCENT, false);
         addRow(menuCard, label("电池优化白名单", 13, TEXT, false), batteryHint,
                 v -> requestBatteryOptimization());
@@ -310,6 +315,7 @@ public class MainActivity extends Activity {
         subtitleText.setText(on
                 ? (err == null ? "iBeacon · 锁屏后持续运行" : "错误：" + err)
                 : "iBeacon · 点击开始后常驻广播");
+        nameHint.setText(BeaconService.advertisedName(this) + " ›");
         boolean exempt = isIgnoringBatteryOptimizations();
         batteryHint.setText(exempt ? "已豁免 ›" : "去设置 ›");
         batteryHint.setTextColor(exempt ? OK : WARN);
@@ -317,6 +323,32 @@ public class MainActivity extends Activity {
                 ? "电池优化：已豁免（后台运行更稳定）"
                 : "电池优化：未豁免 · 可能被系统冻结");
         batteryStatus.setTextColor(exempt ? OK : WARN);
+    }
+
+    private void showNameDialog() {
+        final EditText input = new EditText(this);
+        input.setText(BeaconService.advertisedName(this));
+        input.setSelection(input.getText().length());
+        input.setHint("广播名称（最多 26 字）");
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(input, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle("广播名称")
+                .setMessage("留空 / 恢复默认 = 使用手机蓝牙名")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> applyAdvertisedName(input.getText().toString()))
+                .setNeutralButton("恢复默认", (d, w) -> applyAdvertisedName(""))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void applyAdvertisedName(String name) {
+        BeaconService.setAdvertisedName(this, name);
+        if (BeaconService.running) BeaconService.restart(this);
+        refresh();
+        Toast.makeText(this, "广播名称：" + BeaconService.advertisedName(this), Toast.LENGTH_SHORT).show();
     }
 
     private void onUpdateChecked(UpdateChecker.Result r) {

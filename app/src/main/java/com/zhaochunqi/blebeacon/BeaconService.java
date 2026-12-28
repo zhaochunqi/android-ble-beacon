@@ -12,6 +12,9 @@ import android.bluetooth.BluetoothManager;
 import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
 import android.bluetooth.le.AdvertiseSettings;
+import android.bluetooth.le.AdvertisingSet;
+import android.bluetooth.le.AdvertisingSetCallback;
+import android.bluetooth.le.AdvertisingSetParameters;
 import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.Context;
 import android.content.Intent;
@@ -44,6 +47,7 @@ public class BeaconService extends Service {
 
     static final String PREFS_NAME = "beacon";
     static final String PREF_RUNNING = "running";
+    static final String PREF_NAME = "broadcast_name";
 
     static final String ACTION_START = "com.zhaochunqi.blebeacon.START";
     static final String ACTION_STOP = "com.zhaochunqi.blebeacon.STOP";
@@ -63,6 +67,8 @@ public class BeaconService extends Service {
 
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback callback;
+    private AdvertisingSet currentSet;
+    private AdvertisingSetCallback setCallback;
     private long lastStartAttemptMs = 0L;
     private long lastBtOffLogMs = 0L;
     private int watchdogTicks = 0;
@@ -215,6 +221,19 @@ public class BeaconService extends Service {
         // BluetoothLeAdvertiser.isAdvertising() is @hide in the public SDK (verified against
         // android-34/android-37 android.jar); call it reflectively and degrade gracefully.
         Boolean stackAdvertising = queryControllerAdvertising();
+        if (advertising && currentSet != null) {
+            // AdvertisingSet path: hidden isAdvertising() may not cover sets, so refresh the
+            // advertisement every ~30 s to recover from silent stack/OEM stops.
+            watchdogTicks++;
+            if (watchdogTicks >= 3) {
+                watchdogTicks = 0;
+                Log.w(TAG, "watchdog: periodic refresh (advertising set)");
+                lastWatchdogRecoveryMs = System.currentTimeMillis();
+                stopAdvertising();
+                startAdvertising();
+            }
+            return;
+        }
         if (advertising && (stackAdvertising == null || stackAdvertising)) {
             watchdogTicks++;
             if (stackAdvertising == null && watchdogTicks >= 2) {
@@ -267,15 +286,16 @@ public class BeaconService extends Service {
         }
     }
 
-    /** Phone name shown in the BLE scan response, so the Mac picker can label the beacon. */
-    private String deviceName() {
+    /** Phone's own Bluetooth name (Settings > Bluetooth name), falling back to adapter/model. */
+    static String defaultDeviceName(Context ctx) {
         String n = null;
         try {
-            n = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
+            n = Settings.Global.getString(ctx.getContentResolver(), Settings.Global.DEVICE_NAME);
         } catch (Exception ignored) { }
         if (n == null || n.trim().isEmpty()) {
             try {
-                BluetoothAdapter a = bluetoothAdapter();
+                BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
+                BluetoothAdapter a = bm != null ? bm.getAdapter() : null;
                 if (a != null) n = a.getName();
             } catch (Exception ignored) { }
         }
@@ -284,11 +304,24 @@ public class BeaconService extends Service {
         return n.trim();
     }
 
-    private void startAdvertising() {
-        startAdvertising(true);
+    static String customName(Context ctx) {
+        String n = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(PREF_NAME, "");
+        return n == null ? "" : n.trim();
     }
 
-    private void startAdvertising(boolean includeName) {
+    static void setAdvertisedName(Context ctx, String name) {
+        String v = name == null ? "" : name.trim();
+        if (v.length() > 26) v = v.substring(0, 26);
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(PREF_NAME, v).apply();
+    }
+
+    /** Name actually sent in the BLE scan response: user override, else the phone's name. */
+    static String advertisedName(Context ctx) {
+        String c = customName(ctx);
+        return c.isEmpty() ? defaultDeviceName(ctx) : c;
+    }
+
+    private void startAdvertising() {
         lastError = null;
         lastStartAttemptMs = System.currentTimeMillis();
         advertising = false;
@@ -308,43 +341,60 @@ public class BeaconService extends Service {
                 return;
             }
 
-            AdvertiseSettings settings = new AdvertiseSettings.Builder()
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                    .setConnectable(false)
-                    .setTimeout(0)
-                    .build();
-
-            final boolean withName = includeName;
+            final String name = advertisedName(this);
             AdvertiseData data = new AdvertiseData.Builder()
-                    .setIncludeDeviceName(withName)
+                    .setIncludeDeviceName(false)
                     .setIncludeTxPowerLevel(false)
                     .addManufacturerData(0x004C, iBeaconPayload())
                     .build();
 
-            callback = new AdvertiseCallback() {
-                @Override
-                public void onStartSuccess(AdvertiseSettings s) {
-                    advertising = true;
-                    lastStartAttemptMs = 0L;
-                    lastError = null;
-                    Log.i(TAG, "advertising started, uuid=" + BEACON_UUID + ", name=" + (withName ? deviceName() : "(off)"));
-                }
-
-                @Override
-                public void onStartFailure(int errorCode) {
-                    advertising = false;
-                    lastStartAttemptMs = 0L;
-                    // A long phone name may not fit the legacy scan response: retry without it.
-                    if (withName && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
-                        Log.w(TAG, "advertise with name too large (code " + errorCode + "), retrying without name");
-                        startAdvertising(false);
-                        return;
+            // The iBeacon manufacturer data fills the 31-byte legacy advertising packet, so the
+            // device name can only travel in the SCAN RESPONSE. That needs startAdvertisingSet
+            // (API 26+). Legacy startAdvertising() has no scan-response argument and would fail
+            // with DATA_TOO_LARGE, which is why earlier versions showed no name at all.
+            if (Build.VERSION.SDK_INT >= 26) {
+                AdvertisingSetParameters params = new AdvertisingSetParameters.Builder()
+                        .setLegacyMode(true)
+                        .setConnectable(false)
+                        .setScannable(true)
+                        .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
+                        .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+                        .build();
+                AdvertiseData scanResponse = new AdvertiseData.Builder()
+                        .setIncludeDeviceName(true)
+                        .build();
+                setCallback = new AdvertisingSetCallback() {
+                    @Override
+                    public void onAdvertisingSetStarted(AdvertisingSet set, int txPower, int status) {
+                        if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                            currentSet = set;
+                            advertising = true;
+                            lastStartAttemptMs = 0L;
+                            lastError = null;
+                            Log.i(TAG, "advertising started (set), uuid=" + BEACON_UUID + ", name=" + name);
+                        } else {
+                            advertising = false;
+                            lastStartAttemptMs = 0L;
+                            Log.w(TAG, "advertise set failed status=" + status + ", falling back to legacy");
+                            cleanupSet();
+                            startLegacyAdvertising(false);
+                        }
                     }
-                    fail("advertise failed: code " + errorCode);
+
+                    @Override
+                    public void onAdvertisingSetStopped(AdvertisingSet set) {
+                        if (currentSet == set) currentSet = null;
+                    }
+                };
+                try {
+                    advertiser.startAdvertisingSet(params, data, scanResponse, null, null, setCallback);
+                    return;
+                } catch (Exception e) {
+                    Log.w(TAG, "startAdvertisingSet unavailable: " + e);
+                    cleanupSet();
                 }
-            };
-            advertiser.startAdvertising(settings, data, callback);
+            }
+            startLegacyAdvertising(false);
         } catch (SecurityException e) {
             fail("Bluetooth permission denied: " + e.getMessage());
         } catch (Exception e) {
@@ -352,14 +402,71 @@ public class BeaconService extends Service {
         }
     }
 
+    private void cleanupSet() {
+        setCallback = null;
+        currentSet = null;
+    }
+
+    /** Legacy single-packet advertising (no scan response). Name only if it fits. */
+    private void startLegacyAdvertising(boolean includeName) {
+        try {
+            AdvertiseSettings settings = new AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setConnectable(false)
+                    .setTimeout(0)
+                    .build();
+            final boolean withName = includeName;
+            AdvertiseData data = new AdvertiseData.Builder()
+                    .setIncludeDeviceName(withName)
+                    .setIncludeTxPowerLevel(false)
+                    .addManufacturerData(0x004C, iBeaconPayload())
+                    .build();
+            callback = new AdvertiseCallback() {
+                @Override
+                public void onStartSuccess(AdvertiseSettings s) {
+                    advertising = true;
+                    lastStartAttemptMs = 0L;
+                    lastError = null;
+                    Log.i(TAG, "advertising started (legacy), uuid=" + BEACON_UUID + ", name=" + (withName ? advertisedName(BeaconService.this) : "(off)"));
+                }
+
+                @Override
+                public void onStartFailure(int errorCode) {
+                    advertising = false;
+                    lastStartAttemptMs = 0L;
+                    if (withName && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
+                        Log.w(TAG, "advertise with name too large (code " + errorCode + "), retrying without name");
+                        startLegacyAdvertising(false);
+                        return;
+                    }
+                    fail("advertise failed: code " + errorCode);
+                }
+            };
+            advertiser.startAdvertising(settings, data, callback);
+        } catch (Exception e) {
+            fail("startLegacyAdvertising error: " + e);
+        }
+    }
+
     private void stopAdvertising() {
-        if (advertiser != null && callback != null) {
-            try {
-                advertiser.stopAdvertising(callback);
-            } catch (Exception ignored) {
+        if (advertiser != null) {
+            if (setCallback != null) {
+                try {
+                    advertiser.stopAdvertisingSet(setCallback);
+                } catch (Exception ignored) {
+                }
+            }
+            if (callback != null) {
+                try {
+                    advertiser.stopAdvertising(callback);
+                } catch (Exception ignored) {
+                }
             }
         }
         callback = null;
+        setCallback = null;
+        currentSet = null;
         advertiser = null;
         advertising = false;
     }
