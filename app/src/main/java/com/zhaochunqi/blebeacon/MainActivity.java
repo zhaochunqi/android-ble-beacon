@@ -19,6 +19,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
@@ -39,9 +42,13 @@ public class MainActivity extends Activity {
     private static final int TEXT = Color.parseColor("#F8FAFC");
     private static final int MUTED = Color.parseColor("#94A3B8");
     private static final int DIM = Color.parseColor("#64748B");
+    private static final int OK = Color.parseColor("#34D399");
+    private static final int WARN = Color.parseColor("#FBBF24");
 
     private TextView stateText;
     private TextView subtitleText;
+    private TextView batteryStatus;
+    private TextView batteryHint;
     private TextView updateHint;
     private View statusDot;
     private Button primary;
@@ -49,6 +56,13 @@ public class MainActivity extends Activity {
     private TextView expandHint;
 
     private long pendingDownloadId = -1;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable uiRefreshRunnable = new Runnable() {
+        @Override public void run() {
+            refresh();
+            uiHandler.postDelayed(this, 2000);
+        }
+    };
 
     private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context ctx, Intent intent) {
@@ -123,16 +137,18 @@ public class MainActivity extends Activity {
         primary.setBackground(card(ACCENT, Color.TRANSPARENT, 12));
         primary.setOnClickListener(v -> onToggle());
         hero.addView(primary, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        batteryStatus = label("", 11, MUTED, false);
+        batteryStatus.setPadding(dp(4), dp(10), dp(4), 0);
+        hero.addView(batteryStatus);
         root.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         space(root, 14);
 
         // rows card
         LinearLayout menuCard = cardLayout(CARD, BORDER, 18);
         menuCard.setPadding(dp(16), 0, dp(16), 0);
-        addRow(menuCard, "电池优化白名单", "去设置 ›", ACCENT, v -> {
-            try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
-            catch (Exception e) { Toast.makeText(this, "无法打开设置", Toast.LENGTH_SHORT).show(); }
-        });
+        batteryHint = label("去设置 ›", 13, ACCENT, false);
+        addRow(menuCard, label("电池优化白名单", 13, TEXT, false), batteryHint,
+                v -> requestBatteryOptimization());
         divider(menuCard);
         updateHint = label("检查更新", 13, TEXT, false);
         addRow(menuCard, updateHint, "已是 v" + UpdateChecker.currentVersion(this) + " ›", MUTED,
@@ -197,12 +213,20 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+        uiHandler.removeCallbacks(uiRefreshRunnable);
+        uiHandler.postDelayed(uiRefreshRunnable, 2000);
+    }
+
+    @Override
+    protected void onPause() {
+        uiHandler.removeCallbacks(uiRefreshRunnable);
+        super.onPause();
     }
 
     private void onToggle() {
         if (BeaconService.running) {
             BeaconService.stop(this);
-            getSharedPreferences("beacon", MODE_PRIVATE).edit().putBoolean("running", false).apply();
+            BeaconService.setRunningPreference(this, false);
             new android.os.Handler().postDelayed(this::refresh, 400);
             return;
         }
@@ -213,8 +237,26 @@ public class MainActivity extends Activity {
             return;
         }
         BeaconService.start(this);
-        getSharedPreferences("beacon", MODE_PRIVATE).edit().putBoolean("running", true).apply();
+        BeaconService.setRunningPreference(this, true);
         new android.os.Handler().postDelayed(this::refresh, 800);
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        PowerManager pm = getSystemService(PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void requestBatteryOptimization() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "无法打开设置，请手动关闭电池优化", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     private void refresh() {
@@ -226,6 +268,13 @@ public class MainActivity extends Activity {
         subtitleText.setText(on
                 ? (err == null ? "iBeacon · 锁屏后持续运行" : "错误：" + err)
                 : "iBeacon · 点击开始后常驻广播");
+        boolean exempt = isIgnoringBatteryOptimizations();
+        batteryHint.setText(exempt ? "已豁免 ›" : "去设置 ›");
+        batteryHint.setTextColor(exempt ? OK : WARN);
+        batteryStatus.setText(exempt
+                ? "电池优化：已豁免（后台运行更稳定）"
+                : "电池优化：未豁免 · 可能被系统冻结");
+        batteryStatus.setTextColor(exempt ? OK : WARN);
     }
 
     private void onUpdateChecked(UpdateChecker.Result r) {
@@ -355,6 +404,7 @@ public class MainActivity extends Activity {
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setPadding(0, dp(14), 0, dp(14));
         r.addView(text);
+        hint.setGravity(Gravity.RIGHT);
         r.addView(hint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         r.setOnClickListener(click);
         parent.addView(r);

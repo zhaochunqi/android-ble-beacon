@@ -4,20 +4,28 @@ import android.bluetooth.BluetoothAdapter;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.util.Log;
 
 /** Restart advertising when Bluetooth is turned back on (ColorOS may drop the advertiser). */
 public class BluetoothBroadcastReceiver extends BroadcastReceiver {
+    private static final String TAG = "BleBeacon";
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
         int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
         if (state == BluetoothAdapter.STATE_OFF) {
             BeaconService.advertising = false;
+            BeaconService.lastError = "Bluetooth is off";
         } else if (state == BluetoothAdapter.STATE_ON) {
             boolean wasRunning = BeaconService.running
-                    || context.getSharedPreferences("beacon", Context.MODE_PRIVATE).getBoolean("running", false);
+                    || BeaconService.isRunningPreference(context);
             if (wasRunning) {
-                BeaconService.restart(context);
+                try {
+                    BeaconService.restart(context);
+                } catch (Exception e) {
+                    Log.w(TAG, "cannot restart after Bluetooth on: " + e);
+                }
             }
         }
     }

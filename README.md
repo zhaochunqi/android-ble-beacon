@@ -37,7 +37,9 @@ Or copy `build/ble-beacon-debug.apk` to the phone and open it (allow install fro
 ## Use
 
 1. Open **BLE Beacon**, tap **开始广播**, grant Bluetooth + notification permissions.
-2. For reliable background advertising on ColorOS/OxygenOS:
+2. Tap **电池优化白名单** in the app to request the battery-optimization exemption directly
+   (or fall back to the system settings list). The status line under the main button shows whether
+   the exemption is currently granted. On ColorOS/OxygenOS also:
    - 电池 → BLE Beacon → 设为「无限制」
    - 手机管家 → 权限 → 自启动 → 允许 BLE Beacon
    - 最近任务里给它上锁（后台锁定）
@@ -45,13 +47,27 @@ Or copy `build/ble-beacon-debug.apk` to the phone and open it (allow install fro
    `mfg=[4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e8…]`. Add it as a device in the Mac config with
    that `mfgPrefix`, `rssiThreshold: -62`, `participates: true`, and set `absentSeconds` back to 60.
 
+## Reliability
+
+`BeaconService` is a foreground service (`connectedDevice` type) that advertises with
+`ADVERTISE_MODE_LOW_LATENCY` and `setTimeout(0)`. A 10 s watchdog checks
+`BluetoothLeAdvertiser.isAdvertising()` and restarts advertising if the Bluetooth stack or OEM
+power manager silently dropped it while the process was still alive; a 5 s retry handles failed
+starts. The user's running state is persisted in SharedPreferences (`beacon` / `running`) by the
+service itself, and `BeaconApplication`, `BootReceiver` and `BluetoothBroadcastReceiver` resume
+advertising on process start, reboot, app update and Bluetooth toggle. No `PARTIAL_WAKE_LOCK` is
+held: BLE advertising is controller-level and a CPU wakelock does not stop OEM freezing.
+
 ## Files
 
 ```
 app/src/main/AndroidManifest.xml
-app/src/main/java/com/zhaochunqi/blebeacon/MainActivity.java   one-screen control panel
-app/src/main/java/com/zhaochunqi/blebeacon/BeaconService.java  foreground service + advertising
+app/src/main/java/com/zhaochunqi/blebeacon/MainActivity.java   one-screen control panel (d2)
+app/src/main/java/com/zhaochunqi/blebeacon/BeaconService.java  foreground service + advertising + watchdog
+app/src/main/java/com/zhaochunqi/blebeacon/BeaconApplication.java  resume on process start
 app/src/main/java/com/zhaochunqi/blebeacon/BootReceiver.java   restart after reboot (if it was on)
+app/src/main/java/com/zhaochunqi/blebeacon/BluetoothBroadcastReceiver.java  restart on Bluetooth on
+app/src/main/java/com/zhaochunqi/blebeacon/UpdateChecker.java  GitHub Releases auto-update
 scripts/build.sh                                               SDK-only APK build
 ```
 

@@ -15,7 +15,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
@@ -23,13 +25,23 @@ import java.util.UUID;
 
 /**
  * Foreground service that continuously advertises an iBeacon.
- * BLE advertising is done by the Bluetooth chip, so it keeps working while the screen is
- * locked/asleep as long as this process lives (keep the app exempt from battery optimization).
+ *
+ * BLE advertising is done by the Bluetooth controller, so it keeps working while the screen is
+ * locked/asleep as long as this process lives and the advertiser was not dropped by the Bluetooth
+ * stack or the OEM power manager. The 10 s watchdog verifies the controller state with
+ * BluetoothLeAdvertiser.isAdvertising() and restarts advertising if it silently disappeared.
  */
 public class BeaconService extends Service {
     private static final String TAG = "BleBeacon";
     private static final String CHANNEL_ID = "beacon";
     private static final int NOTIFICATION_ID = 42;
+    private static final long RETRY_INTERVAL_MS = 5000L;
+    private static final long WATCHDOG_INTERVAL_MS = 10000L;
+    private static final long START_PENDING_MS = 3000L;
+    private static final long BT_OFF_LOG_INTERVAL_MS = 60000L;
+
+    static final String PREFS_NAME = "beacon";
+    static final String PREF_RUNNING = "running";
 
     static final String ACTION_START = "com.zhaochunqi.blebeacon.START";
     static final String ACTION_STOP = "com.zhaochunqi.blebeacon.STOP";
@@ -45,14 +57,28 @@ public class BeaconService extends Service {
     static volatile boolean running = false;
     static volatile boolean advertising = false;
     static volatile String lastError = null;
+    static volatile long lastWatchdogRecoveryMs = 0L;
 
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback callback;
-    private final android.os.Handler retryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private long lastStartAttemptMs = 0L;
+    private long lastBtOffLogMs = 0L;
+    private int watchdogTicks = 0;
+    private final Handler monitorHandler = new Handler(Looper.getMainLooper());
+
     private final Runnable retryRunnable = new Runnable() {
         @Override public void run() {
-            if (running && !advertising) startAdvertising();
-            if (running) retryHandler.postDelayed(this, 5000);
+            if (!running) return;
+            if (!advertising && !startPending()) startAdvertising();
+            monitorHandler.postDelayed(this, RETRY_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable watchdogRunnable = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            checkAdvertising();
+            monitorHandler.postDelayed(this, WATCHDOG_INTERVAL_MS);
         }
     };
 
@@ -60,30 +86,47 @@ public class BeaconService extends Service {
     public void onCreate() {
         super.onCreate();
         createChannel();
+        // A recreated service (or one started by a receiver before its intent arrives)
+        // must resume advertising if the user's persisted intent is still "running".
+        if (isRunningPreference(this)) {
+            running = true;
+            try {
+                startInForeground();
+            } catch (Exception e) {
+                fail("foreground start failed: " + e);
+            }
+            startAdvertising();
+            startMonitors();
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // START_STICKY restarts deliver a null intent; treat it as START.
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)) {
             shutdown();
             return START_NOT_STICKY;
         }
 
-        startInForeground();
+        setRunningPreference(this, true);
         running = true;
-        if (ACTION_RESTART.equals(action) || !advertising) {
+        try {
+            startInForeground();
+        } catch (Exception e) {
+            fail("foreground start failed: " + e);
+        }
+        if (ACTION_RESTART.equals(action) || (!advertising && !startPending())) {
             stopAdvertising();
             startAdvertising();
         }
-        retryHandler.removeCallbacks(retryRunnable);
-        retryHandler.postDelayed(retryRunnable, 5000);
+        startMonitors();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        retryHandler.removeCallbacks(retryRunnable);
+        stopMonitors();
         stopAdvertising();
         running = false;
         super.onDestroy();
@@ -92,6 +135,30 @@ public class BeaconService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    static boolean isRunningPreference(Context ctx) {
+        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PREF_RUNNING, false);
+    }
+
+    static void setRunningPreference(Context ctx, boolean value) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(PREF_RUNNING, value).apply();
+    }
+
+    private boolean startPending() {
+        return lastStartAttemptMs != 0L && System.currentTimeMillis() - lastStartAttemptMs < START_PENDING_MS;
+    }
+
+    private void startMonitors() {
+        monitorHandler.removeCallbacks(retryRunnable);
+        monitorHandler.removeCallbacks(watchdogRunnable);
+        monitorHandler.postDelayed(retryRunnable, RETRY_INTERVAL_MS);
+        monitorHandler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS);
+    }
+
+    private void stopMonitors() {
+        monitorHandler.removeCallbacks(retryRunnable);
+        monitorHandler.removeCallbacks(watchdogRunnable);
     }
 
     // --- notification ---
@@ -114,6 +181,7 @@ public class BeaconService extends Service {
                 .setContentText("UUID " + BEACON_UUID)
                 .setContentIntent(pi)
                 .setOngoing(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
                 .addAction(new Notification.Action.Builder(null, "Stop", stopPi).build())
                 .build();
     }
@@ -127,54 +195,131 @@ public class BeaconService extends Service {
         }
     }
 
-    // --- advertising ---
+    // --- advertising + watchdog ---
+
+    /** Verify the controller is actually advertising, not just that onStartSuccess once fired. */
+    private void checkAdvertising() {
+        BluetoothAdapter adapter = bluetoothAdapter();
+        if (adapter == null || !isBluetoothEnabled(adapter)) {
+            advertising = false;
+            lastError = "Bluetooth is off";
+            long now = System.currentTimeMillis();
+            if (now - lastBtOffLogMs >= BT_OFF_LOG_INTERVAL_MS) {
+                lastBtOffLogMs = now;
+                Log.w(TAG, "watchdog: Bluetooth off, waiting for STATE_ON");
+            }
+            return;
+        }
+        // BluetoothLeAdvertiser.isAdvertising() is @hide in the public SDK (verified against
+        // android-34/android-37 android.jar); call it reflectively and degrade gracefully.
+        Boolean stackAdvertising = queryControllerAdvertising();
+        if (advertising && (stackAdvertising == null || stackAdvertising)) {
+            watchdogTicks++;
+            if (stackAdvertising == null && watchdogTicks >= 2) {
+                // No controller-state query available: refresh advertising every ~20 s so a
+                // silent stack/OEM stop cannot last longer than the Mac's 30 s absence timeout.
+                watchdogTicks = 0;
+                Log.w(TAG, "watchdog: isAdvertising() unavailable, periodic refresh");
+                lastWatchdogRecoveryMs = System.currentTimeMillis();
+                stopAdvertising();
+                startAdvertising();
+            }
+            return;
+        }
+        watchdogTicks = 0;
+        if (!advertising && startPending()) return; // start callback still in flight
+
+        Log.w(TAG, "watchdog: advertising inactive (callback=" + advertising
+                + ", isAdvertising=" + stackAdvertising + "), restarting");
+        lastWatchdogRecoveryMs = System.currentTimeMillis();
+        stopAdvertising();
+        startAdvertising();
+    }
+
+    /** null when the hidden API is unavailable or blocked by hidden-API enforcement. */
+    private Boolean queryControllerAdvertising() {
+        if (advertiser == null) return Boolean.FALSE;
+        try {
+            java.lang.reflect.Method m = BluetoothLeAdvertiser.class.getDeclaredMethod("isAdvertising");
+            Object result = m.invoke(advertiser);
+            return result instanceof Boolean ? (Boolean) result : null;
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (Exception e) {
+            Log.d(TAG, "isAdvertising() reflection unavailable: " + e);
+            return null;
+        }
+    }
+
+    private BluetoothAdapter bluetoothAdapter() {
+        BluetoothManager bm = getSystemService(BluetoothManager.class);
+        return bm != null ? bm.getAdapter() : null;
+    }
+
+    private boolean isBluetoothEnabled(BluetoothAdapter adapter) {
+        try {
+            return adapter.isEnabled();
+        } catch (SecurityException e) {
+            Log.w(TAG, "Bluetooth permission denied: " + e.getMessage());
+            return false;
+        }
+    }
 
     private void startAdvertising() {
         lastError = null;
-        BluetoothManager bm = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
-        if (adapter == null || !adapter.isEnabled()) {
-            fail("Bluetooth is off");
-            return;
-        }
-        if (!adapter.isMultipleAdvertisementSupported()) {
-            fail("BLE advertising not supported by this device");
-            return;
-        }
-        advertiser = adapter.getBluetoothLeAdvertiser();
-        if (advertiser == null) {
-            fail("cannot get BluetoothLeAdvertiser");
-            return;
-        }
-
-        AdvertiseSettings settings = new AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                .setConnectable(false)
-                .setTimeout(0)
-                .build();
-
-        AdvertiseData data = new AdvertiseData.Builder()
-                .setIncludeDeviceName(false)
-                .setIncludeTxPowerLevel(false)
-                .addManufacturerData(0x004C, iBeaconPayload())
-                .build();
-
-        callback = new AdvertiseCallback() {
-            @Override
-            public void onStartSuccess(AdvertiseSettings s) {
-                advertising = true;
-                lastError = null;
-                Log.i(TAG, "advertising started, uuid=" + BEACON_UUID);
+        lastStartAttemptMs = System.currentTimeMillis();
+        advertising = false;
+        try {
+            BluetoothAdapter adapter = bluetoothAdapter();
+            if (adapter == null || !isBluetoothEnabled(adapter)) {
+                fail("Bluetooth is off");
+                return;
+            }
+            if (!adapter.isMultipleAdvertisementSupported()) {
+                fail("BLE advertising not supported by this device");
+                return;
+            }
+            advertiser = adapter.getBluetoothLeAdvertiser();
+            if (advertiser == null) {
+                fail("cannot get BluetoothLeAdvertiser");
+                return;
             }
 
-            @Override
-            public void onStartFailure(int errorCode) {
-                advertising = false;
-                fail("advertise failed: code " + errorCode);
-            }
-        };
-        advertiser.startAdvertising(settings, data, callback);
+            AdvertiseSettings settings = new AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setConnectable(false)
+                    .setTimeout(0)
+                    .build();
+
+            AdvertiseData data = new AdvertiseData.Builder()
+                    .setIncludeDeviceName(false)
+                    .setIncludeTxPowerLevel(false)
+                    .addManufacturerData(0x004C, iBeaconPayload())
+                    .build();
+
+            callback = new AdvertiseCallback() {
+                @Override
+                public void onStartSuccess(AdvertiseSettings s) {
+                    advertising = true;
+                    lastStartAttemptMs = 0L;
+                    lastError = null;
+                    Log.i(TAG, "advertising started, uuid=" + BEACON_UUID);
+                }
+
+                @Override
+                public void onStartFailure(int errorCode) {
+                    advertising = false;
+                    lastStartAttemptMs = 0L;
+                    fail("advertise failed: code " + errorCode);
+                }
+            };
+            advertiser.startAdvertising(settings, data, callback);
+        } catch (SecurityException e) {
+            fail("Bluetooth permission denied: " + e.getMessage());
+        } catch (Exception e) {
+            fail("startAdvertising error: " + e);
+        }
     }
 
     private void stopAdvertising() {
@@ -209,6 +354,9 @@ public class BeaconService extends Service {
     }
 
     private void shutdown() {
+        // Persist the STOP first so process-start / boot receivers do not resurrect the service.
+        setRunningPreference(this, false);
+        stopMonitors();
         stopAdvertising();
         running = false;
         if (Build.VERSION.SDK_INT >= 24) {
