@@ -6,6 +6,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
+import android.os.Build;
+import android.provider.Settings;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
@@ -265,7 +267,28 @@ public class BeaconService extends Service {
         }
     }
 
+    /** Phone name shown in the BLE scan response, so the Mac picker can label the beacon. */
+    private String deviceName() {
+        String n = null;
+        try {
+            n = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
+        } catch (Exception ignored) { }
+        if (n == null || n.trim().isEmpty()) {
+            try {
+                BluetoothAdapter a = bluetoothAdapter();
+                if (a != null) n = a.getName();
+            } catch (Exception ignored) { }
+        }
+        if (n == null || n.trim().isEmpty()) n = Build.MODEL;
+        if (n == null) n = "Android";
+        return n.trim();
+    }
+
     private void startAdvertising() {
+        startAdvertising(true);
+    }
+
+    private void startAdvertising(boolean includeName) {
         lastError = null;
         lastStartAttemptMs = System.currentTimeMillis();
         advertising = false;
@@ -292,8 +315,9 @@ public class BeaconService extends Service {
                     .setTimeout(0)
                     .build();
 
+            final boolean withName = includeName;
             AdvertiseData data = new AdvertiseData.Builder()
-                    .setIncludeDeviceName(false)
+                    .setIncludeDeviceName(withName)
                     .setIncludeTxPowerLevel(false)
                     .addManufacturerData(0x004C, iBeaconPayload())
                     .build();
@@ -304,13 +328,19 @@ public class BeaconService extends Service {
                     advertising = true;
                     lastStartAttemptMs = 0L;
                     lastError = null;
-                    Log.i(TAG, "advertising started, uuid=" + BEACON_UUID);
+                    Log.i(TAG, "advertising started, uuid=" + BEACON_UUID + ", name=" + (withName ? deviceName() : "(off)"));
                 }
 
                 @Override
                 public void onStartFailure(int errorCode) {
                     advertising = false;
                     lastStartAttemptMs = 0L;
+                    // A long phone name may not fit the legacy scan response: retry without it.
+                    if (withName && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
+                        Log.w(TAG, "advertise with name too large (code " + errorCode + "), retrying without name");
+                        startAdvertising(false);
+                        return;
+                    }
                     fail("advertise failed: code " + errorCode);
                 }
             };
