@@ -19,6 +19,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -56,6 +57,7 @@ public class MainActivity extends Activity {
     private TextView expandHint;
 
     private long pendingDownloadId = -1;
+    private Uri pendingInstallUri = null;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable uiRefreshRunnable = new Runnable() {
         @Override public void run() {
@@ -78,10 +80,8 @@ public class MainActivity extends Activity {
                 }
                 Uri uri = dm.getUriForDownloadedFile(id);
                 if (uri == null) return;
-                Intent install = new Intent(Intent.ACTION_VIEW);
-                install.setDataAndType(uri, "application/vnd.android.package-archive");
-                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(install);
+                pendingDownloadId = -1;
+                installPendingApk(ctx, uri);
             }
         }
     };
@@ -195,7 +195,9 @@ public class MainActivity extends Activity {
 
         IntentFilter dlFilter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
         try {
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadReceiver, dlFilter, Context.RECEIVER_NOT_EXPORTED);
+            // DownloadManager broadcasts come from another process (downloads provider),
+            // so the receiver must be exported to receive ACTION_DOWNLOAD_COMPLETE.
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadReceiver, dlFilter, Context.RECEIVER_EXPORTED);
             else registerReceiver(downloadReceiver, dlFilter);
         } catch (Exception ignored) {}
         try {
@@ -215,6 +217,46 @@ public class MainActivity extends Activity {
         refresh();
         uiHandler.removeCallbacks(uiRefreshRunnable);
         uiHandler.postDelayed(uiRefreshRunnable, 2000);
+        // Returning from the "install unknown apps" settings screen -> continue installing.
+        if (pendingInstallUri != null && getPackageManager().canRequestPackageInstalls()) {
+            Uri uri = pendingInstallUri;
+            pendingInstallUri = null;
+            installPendingApk(this, uri);
+        }
+        // Fallback if the download-complete broadcast was missed: poll the download status.
+        if (pendingDownloadId != -1) {
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(pendingDownloadId))) {
+                if (c != null && c.moveToFirst()
+                        && c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL) {
+                    long id = pendingDownloadId;
+                    pendingDownloadId = -1;
+                    Uri uri = dm.getUriForDownloadedFile(id);
+                    if (uri != null) installPendingApk(this, uri);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** Launch the system package installer, handling the "unknown sources" special access. */
+    private void installPendingApk(Context ctx, Uri uri) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                pendingInstallUri = uri;
+                Toast.makeText(this, "请允许「安装未知应用」后再返回", Toast.LENGTH_LONG).show();
+                Intent allow = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                allow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(allow);
+                return;
+            }
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(uri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(install);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开安装界面，请到「下载」里手动安装", Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override
@@ -300,12 +342,16 @@ public class MainActivity extends Activity {
 
     private void startDownload(String apkUrl) {
         try {
+            String name = apkUrl.substring(apkUrl.lastIndexOf('/') + 1);
+            if (!name.endsWith(".apk")) name = "ble-beacon-update.apk";
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
             req.setTitle("BLE Beacon 更新");
-            req.setDescription(apkUrl.substring(apkUrl.lastIndexOf('/') + 1));
+            req.setDescription(name);
+            req.setMimeType("application/vnd.android.package-archive");
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
             pendingDownloadId = ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
-            Toast.makeText(this, "开始下载，完成后请确认安装", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "开始下载，完成后会弹出安装确认", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Toast.makeText(this, "下载失败，请打开 Release 页手动下载", Toast.LENGTH_SHORT).show();
         }
