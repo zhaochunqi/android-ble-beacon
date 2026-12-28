@@ -72,6 +72,7 @@ public class BeaconService extends Service {
     private long lastStartAttemptMs = 0L;
     private long lastBtOffLogMs = 0L;
     private int watchdogTicks = 0;
+    private String lastAdvertisedName = "";
     private final Handler monitorHandler = new Handler(Looper.getMainLooper());
 
     private final Runnable retryRunnable = new Runnable() {
@@ -220,6 +221,18 @@ public class BeaconService extends Service {
         }
         // BluetoothLeAdvertiser.isAdvertising() is @hide in the public SDK (verified against
         // android-34/android-37 android.jar); call it reflectively and degrade gracefully.
+        // Phone Bluetooth name (or in-app broadcast name) changed? Restart so the scan
+        // response carries the new name (the controller caches it at startAdvertising time).
+        if (advertising) {
+            String want = advertisedName(this);
+            if (!want.equals(lastAdvertisedName)) {
+                Log.i(TAG, "name changed: " + lastAdvertisedName + " -> " + want + ", restarting");
+                watchdogTicks = 0;
+                stopAdvertising();
+                startAdvertising();
+                return;
+            }
+        }
         Boolean stackAdvertising = queryControllerAdvertising();
         if (advertising && currentSet != null) {
             // AdvertisingSet path: hidden isAdvertising() may not cover sets, so refresh the
@@ -289,14 +302,15 @@ public class BeaconService extends Service {
     /** Phone's own Bluetooth name (Settings > Bluetooth name), falling back to adapter/model. */
     static String defaultDeviceName(Context ctx) {
         String n = null;
+        // The adapter's own name is what the user edits as "Bluetooth name"; prefer it.
         try {
-            n = Settings.Global.getString(ctx.getContentResolver(), Settings.Global.DEVICE_NAME);
+            BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
+            BluetoothAdapter a = bm != null ? bm.getAdapter() : null;
+            if (a != null) n = a.getName();
         } catch (Exception ignored) { }
         if (n == null || n.trim().isEmpty()) {
             try {
-                BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
-                BluetoothAdapter a = bm != null ? bm.getAdapter() : null;
-                if (a != null) n = a.getName();
+                n = Settings.Global.getString(ctx.getContentResolver(), Settings.Global.DEVICE_NAME);
             } catch (Exception ignored) { }
         }
         if (n == null || n.trim().isEmpty()) n = Build.MODEL;
@@ -369,6 +383,7 @@ public class BeaconService extends Service {
                         if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
                             currentSet = set;
                             advertising = true;
+                            lastAdvertisedName = name;
                             lastStartAttemptMs = 0L;
                             lastError = null;
                             Log.i(TAG, "advertising started (set), uuid=" + BEACON_UUID + ", name=" + name);
@@ -426,6 +441,7 @@ public class BeaconService extends Service {
                 @Override
                 public void onStartSuccess(AdvertiseSettings s) {
                     advertising = true;
+                    lastAdvertisedName = advertisedName(BeaconService.this);
                     lastStartAttemptMs = 0L;
                     lastError = null;
                     Log.i(TAG, "advertising started (legacy), uuid=" + BEACON_UUID + ", name=" + (withName ? advertisedName(BeaconService.this) : "(off)"));

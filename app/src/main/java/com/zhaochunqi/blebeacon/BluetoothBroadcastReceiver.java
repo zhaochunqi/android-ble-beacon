@@ -12,7 +12,18 @@ public class BluetoothBroadcastReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+        String action = intent.getAction();
+        if ("android.bluetooth.adapter.action.LOCAL_NAME_CHANGED".equals(action)) {
+            if (BeaconService.running || BeaconService.isRunningPreference(context)) {
+                try {
+                    BeaconService.restart(context);
+                } catch (Exception e) {
+                    Log.w(TAG, "cannot restart after name change: " + e);
+                }
+            }
+            return;
+        }
+        if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) return;
         int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
         if (state == BluetoothAdapter.STATE_OFF) {
             BeaconService.advertising = false;
