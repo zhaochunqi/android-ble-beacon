@@ -127,10 +127,21 @@ public class MainActivity extends Activity {
         root.addView(checkUpdate);
 
         setContentView(root);
-        registerReceiver(downloadReceiver, new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
-        if (UpdateChecker.shouldAutoCheck(this)) {
-            UpdateChecker.checkAsync(this, false, this::onUpdateChecked);
+        IntentFilter dlFilter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(downloadReceiver, dlFilter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(downloadReceiver, dlFilter);
+            }
+        } catch (Exception ignored) {
+            // Download notifications are best-effort; never crash the app.
         }
+        try {
+            if (UpdateChecker.shouldAutoCheck(this)) {
+                UpdateChecker.checkAsync(this, false, this::onUpdateChecked);
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
