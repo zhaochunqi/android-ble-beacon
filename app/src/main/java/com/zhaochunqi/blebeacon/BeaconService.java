@@ -176,9 +176,9 @@ public class BeaconService extends Service {
         Intent stop = new Intent(this, BeaconService.class).setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("BLE beacon advertising")
-                .setContentText("UUID " + BEACON_UUID)
+                .setSmallIcon(com.zhaochunqi.blebeacon.R.drawable.ic_launcher_foreground)
+                .setContentTitle("BLE Beacon")
+                .setContentText("iBeacon 正在广播 · 锁屏后继续")
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
