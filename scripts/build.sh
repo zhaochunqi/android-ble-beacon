@@ -32,7 +32,7 @@ echo "[2/6] aapt2 link"
   --min-sdk-version 26 --target-sdk-version 34
 
 echo "[3/6] javac"
-"$JAVAC" --release 17 -cp "$PLATFORM" -d "$OUT/classes" $(find "$SRC/java" -name '*.java')
+"$JAVAC" --release 17 -cp "$PLATFORM" -d "$OUT/classes" $(find "$SRC/java" -name '*.java') $(find "$OUT/gen" -name '*.java')
 
 echo "[4/6] d8"
 (cd "$OUT/classes" && "$JAR" cf "$OUT/classes.jar" .)

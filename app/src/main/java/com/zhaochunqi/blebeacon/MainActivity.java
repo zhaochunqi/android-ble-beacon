@@ -2,49 +2,63 @@ package com.zhaochunqi.blebeacon;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
-import android.content.BroadcastReceiver;
-import android.content.IntentFilter;
-import android.database.Cursor;
-import android.net.Uri;
-import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.zhaochunqi.blebeacon.UpdateChecker;
-
-/** One-screen control panel: start/stop the iBeacon advertisement. */
+/** Dark compact control panel (d2) for the iBeacon foreground service. */
 public class MainActivity extends Activity {
     private static final int REQ_PERMS = 100;
+    private static final int BG = Color.parseColor("#0F172A");
+    private static final int CARD = Color.parseColor("#1E293B");
+    private static final int BORDER = Color.parseColor("#334155");
+    private static final int ACCENT = Color.parseColor("#38BDF8");
+    private static final int TEXT = Color.parseColor("#F8FAFC");
+    private static final int MUTED = Color.parseColor("#94A3B8");
+    private static final int DIM = Color.parseColor("#64748B");
 
-    private TextView status;
-    private TextView detail;
-    private Button toggle;
+    private TextView stateText;
+    private TextView subtitleText;
+    private TextView updateHint;
+    private View statusDot;
+    private Button primary;
+    private LinearLayout details;
+    private TextView expandHint;
+
     private long pendingDownloadId = -1;
+
     private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context ctx, Intent intent) {
             if (!DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
             long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
             if (id != pendingDownloadId) return;
             DownloadManager dm = (DownloadManager) ctx.getSystemService(DOWNLOAD_SERVICE);
-            DownloadManager.Query q = new DownloadManager.Query().setFilterById(id);
-            try (Cursor c = dm.query(q)) {
+            try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(id))) {
                 if (c == null || !c.moveToFirst()) return;
-                int status = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS));
-                if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                if (c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS)) != DownloadManager.STATUS_SUCCESSFUL) {
                     Toast.makeText(ctx, "更新包下载失败", Toast.LENGTH_SHORT).show();
                     return;
                 }
@@ -61,86 +75,115 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(24), dp(32), dp(24), dp(24));
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(16), dp(16), dp(16), dp(20));
 
-        TextView title = new TextView(this);
-        title.setText("BLE Beacon");
-        title.setTextSize(24);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
+        // App bar
+        LinearLayout bar = row(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, 0, 0, dp(14));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_launcher_foreground);
+        icon.setBackground(card(CARD, BORDER, 10));
+        icon.setPadding(dp(6), dp(6), dp(6), dp(6));
+        bar.addView(icon, lp(dp(38), dp(38)));
+        TextView title = label("BLE Beacon", 19, TEXT, true);
+        title.setPadding(dp(12), 0, 0, 0);
+        bar.addView(title);
+        TextView ver = label("v" + UpdateChecker.currentVersion(this), 11, DIM, false);
+        ver.setGravity(Gravity.RIGHT);
+        bar.addView(ver, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(bar);
 
-        status = new TextView(this);
-        status.setTextSize(18);
-        status.setPadding(0, dp(20), 0, dp(4));
-        root.addView(status);
+        // Status hero card
+        LinearLayout hero = cardLayout(CARD, BORDER, 18);
+        hero.setPadding(dp(16), dp(16), dp(16), dp(16));
+        LinearLayout statusRow = row(this);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusDot = new View(this);
+        statusDot.setBackground(dot(ACCENT));
+        statusRow.addView(statusDot, lp(dp(11), dp(11)));
+        stateText = label("正在广播", 26, TEXT, true);
+        stateText.setPadding(dp(10), 0, 0, 0);
+        statusRow.addView(stateText);
+        hero.addView(statusRow);
+        subtitleText = label("iBeacon · 锁屏后持续运行", 12, MUTED, false);
+        subtitleText.setPadding(0, dp(8), 0, dp(16));
+        hero.addView(subtitleText);
 
-        detail = new TextView(this);
-        detail.setTextSize(13);
-        detail.setPadding(0, 0, 0, dp(16));
-        root.addView(detail);
+        primary = new Button(this);
+        primary.setTextColor(BG);
+        primary.setTextSize(15);
+        primary.setTypeface(Typeface.DEFAULT_BOLD);
+        primary.setBackground(card(ACCENT, Color.TRANSPARENT, 12));
+        primary.setOnClickListener(v -> onToggle());
+        hero.addView(primary, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        root.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        space(root, 14);
 
-        toggle = new Button(this);
-        toggle.setTextSize(18);
-        toggle.setOnClickListener(v -> onToggle());
-        root.addView(toggle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        // rows card
+        LinearLayout menuCard = cardLayout(CARD, BORDER, 18);
+        menuCard.setPadding(dp(16), 0, dp(16), 0);
+        addRow(menuCard, "电池优化白名单", "去设置 ›", ACCENT, v -> {
+            try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
+            catch (Exception e) { Toast.makeText(this, "无法打开设置", Toast.LENGTH_SHORT).show(); }
+        });
+        divider(menuCard);
+        updateHint = label("检查更新", 13, TEXT, false);
+        addRow(menuCard, updateHint, "已是 v" + UpdateChecker.currentVersion(this) + " ›", MUTED,
+                v -> UpdateChecker.checkAsync(this, true, this::onUpdateChecked));
+        divider(menuCard);
+        expandHint = label("展开 ›", 13, MUTED, false);
+        addRow(menuCard, label("详细信息（UUID / mfgPrefix）", 13, TEXT, false), expandHint, v -> {
+            int next = details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE;
+            details.setVisibility(next);
+            expandHint.setText(next == View.VISIBLE ? "收起 ›" : "展开 ›");
+        });
+        root.addView(menuCard);
+        space(root, 14);
 
-        TextView uuid = new TextView(this);
-        uuid.setText("iBeacon UUID\n" + BeaconService.BEACON_UUID);
-        uuid.setTypeface(Typeface.MONOSPACE);
-        uuid.setTextSize(13);
-        uuid.setPadding(0, dp(24), 0, dp(4));
-        root.addView(uuid);
+        // details (collapsed by default)
+        details = cardLayout(CARD, BORDER, 18);
+        details.setPadding(dp(16), dp(14), dp(16), dp(14));
+        details.setVisibility(View.GONE);
+        String prefix = "4c000215" + BeaconService.BEACON_UUID.replace("-", "");
+        details.addView(label("Mac 端 mfgPrefix", 11, MUTED, true));
+        details.addView(mono(prefix, 11, TEXT));
+        space(details, 10);
+        details.addView(label("iBeacon UUID", 11, MUTED, true));
+        details.addView(mono(BeaconService.BEACON_UUID, 12, TEXT));
+        Button copy = new Button(this);
+        copy.setText("复制 mfgPrefix");
+        copy.setTextSize(12);
+        copy.setBackground(card(BORDER, Color.TRANSPARENT, 10));
+        copy.setTextColor(TEXT);
+        copy.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("mfgPrefix", prefix));
+            Toast.makeText(this, "已复制 mfgPrefix", Toast.LENGTH_SHORT).show();
+        });
+        details.addView(copy, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        root.addView(details);
 
-        TextView mac = new TextView(this);
-        mac.setText("Mac 端 mfgPrefix:\n4c000215" + BeaconService.BEACON_UUID.replace("-", ""));
-        mac.setTypeface(Typeface.MONOSPACE);
-        mac.setTextSize(12);
-        mac.setPadding(0, dp(8), 0, dp(16));
-        root.addView(mac);
-
-        TextView hint = new TextView(this);
-        hint.setText("要让锁屏后继续广播：\n" +
-                "1. 在系统设置里把本应用设为「电池无限制」（不省电）\n" +
-                "2. 允许自启动 / 后台运行（ColorOS: 手机管家 → 权限 → 自启动）\n" +
-                "3. 保持蓝牙开启（不要开飞行模式）");
-        hint.setTextSize(13);
-        hint.setPadding(0, dp(8), 0, dp(16));
+        TextView hint = label("保持蓝牙开启并允许自启动，锁屏后广播不会中断。", 11, DIM, false);
+        hint.setPadding(dp(4), dp(12), dp(4), 0);
         root.addView(hint);
 
-        Button battery = new Button(this);
-        battery.setText("打开电池优化设置");
-        battery.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-            } catch (Exception e) {
-                Toast.makeText(this, "无法打开设置", Toast.LENGTH_SHORT).show();
-            }
-        });
-        root.addView(battery);
-
-        Button checkUpdate = new Button(this);
-        checkUpdate.setText("检查更新");
-        checkUpdate.setOnClickListener(v -> UpdateChecker.checkAsync(this, true, this::onUpdateChecked));
-        root.addView(checkUpdate);
-
         setContentView(root);
+        refresh();
+
         IntentFilter dlFilter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
         try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(downloadReceiver, dlFilter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                registerReceiver(downloadReceiver, dlFilter);
-            }
-        } catch (Exception ignored) {
-            // Download notifications are best-effort; never crash the app.
-        }
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadReceiver, dlFilter, Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(downloadReceiver, dlFilter);
+        } catch (Exception ignored) {}
         try {
-            if (UpdateChecker.shouldAutoCheck(this)) {
-                UpdateChecker.checkAsync(this, false, this::onUpdateChecked);
-            }
+            if (UpdateChecker.shouldAutoCheck(this)) UpdateChecker.checkAsync(this, false, this::onUpdateChecked);
         } catch (Exception ignored) {}
     }
 
@@ -148,44 +191,6 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) {}
         super.onDestroy();
-    }
-
-    private void onUpdateChecked(UpdateChecker.Result r) {
-        if (r == null) {
-            Toast.makeText(this, "检查更新失败（网络不可用）", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (!r.newer) {
-            Toast.makeText(this, "已是最新版本 " + UpdateChecker.currentVersion(this), Toast.LENGTH_SHORT).show();
-            return;
-        }
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
-        b.setTitle("发现新版本 " + r.tag);
-        b.setMessage("当前版本 v" + UpdateChecker.currentVersion(this)
-                + "\n\n" + (r.notes == null ? "" : r.notes.substring(0, Math.min(r.notes.length(), 300))));
-        if (r.apkUrl != null && !r.apkUrl.isEmpty()) {
-            b.setPositiveButton("下载安装", (d, w) -> startDownload(r.apkUrl));
-        }
-        b.setNegativeButton("稍后", null);
-        b.setNeutralButton("打开 Release 页", (d, w) -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(r.htmlUrl))); }
-            catch (Exception ignored) {}
-        });
-        b.show();
-    }
-
-    private void startDownload(String apkUrl) {
-        try {
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
-            req.setTitle("BLE Beacon 更新");
-            req.setDescription(apkUrl.substring(apkUrl.lastIndexOf('/') + 1));
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-            pendingDownloadId = dm.enqueue(req);
-            Toast.makeText(this, "开始下载，完成后请确认安装", Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "下载失败，请打开 Release 页手动下载", Toast.LENGTH_SHORT).show();
-        }
     }
 
     @Override
@@ -203,8 +208,7 @@ public class MainActivity extends Activity {
         }
         if (!ensurePermissions()) return;
         BluetoothManager bm = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
-        if (adapter == null || !adapter.isEnabled()) {
+        if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
             Toast.makeText(this, "蓝牙未开启", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -215,12 +219,47 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         boolean on = BeaconService.running;
-        status.setText(on ? (BeaconService.advertising ? "● 正在广播" : "◐ 启动中…") : "○ 未广播");
-        toggle.setText(on ? "停止广播" : "开始广播");
+        stateText.setText(on ? (BeaconService.advertising ? "正在广播" : "启动中…") : "未广播");
+        statusDot.setBackground(dot(on ? ACCENT : DIM));
+        primary.setText(on ? "停止广播" : "开始广播");
         String err = BeaconService.lastError;
-        detail.setText(on
-                ? (err == null ? "锁屏/息屏后广播会继续（屏幕熄灭不影响蓝牙芯片广播）" : "错误：" + err)
-                : "点击开始：广播一个固定 UUID 的 iBeacon");
+        subtitleText.setText(on
+                ? (err == null ? "iBeacon · 锁屏后持续运行" : "错误：" + err)
+                : "iBeacon · 点击开始后常驻广播");
+    }
+
+    private void onUpdateChecked(UpdateChecker.Result r) {
+        if (r == null) {
+            Toast.makeText(this, "检查更新失败（网络不可用）", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!r.newer) {
+            Toast.makeText(this, "已是最新版本 " + UpdateChecker.currentVersion(this), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("发现新版本 " + r.tag);
+        b.setMessage("当前版本 v" + UpdateChecker.currentVersion(this)
+                + "\n\n" + (r.notes == null ? "" : r.notes.substring(0, Math.min(r.notes.length(), 300))));
+        if (r.apkUrl != null && !r.apkUrl.isEmpty()) b.setPositiveButton("下载安装", (d, w) -> startDownload(r.apkUrl));
+        b.setNegativeButton("稍后", null);
+        b.setNeutralButton("打开 Release 页", (d, w) -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(r.htmlUrl))); } catch (Exception ignored) {}
+        });
+        b.show();
+    }
+
+    private void startDownload(String apkUrl) {
+        try {
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(apkUrl));
+            req.setTitle("BLE Beacon 更新");
+            req.setDescription(apkUrl.substring(apkUrl.lastIndexOf('/') + 1));
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            pendingDownloadId = ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
+            Toast.makeText(this, "开始下载，完成后请确认安装", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "下载失败，请打开 Release 页手动下载", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private boolean ensurePermissions() {
@@ -241,16 +280,96 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_PERMS) return;
-        boolean all = true;
-        for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) all = false;
-        if (all) {
-            onToggle();
-        } else {
+        for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "需要蓝牙与通知权限才能广播", Toast.LENGTH_SHORT).show();
+            return;
         }
+        onToggle();
     }
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
+    // --- UI helpers ---
+
+    private static LinearLayout row(Context c) { return new LinearLayout(c); }
+
+    private static LinearLayout.LayoutParams lp(int w, int h) { return new LinearLayout.LayoutParams(w, h); }
+
+    private TextView label(String text, float sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
     }
+
+    private TextView mono(String text, float sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setTypeface(Typeface.MONOSPACE);
+        return t;
+    }
+
+    private LinearLayout cardLayout(int bg, int stroke, int radius) {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setBackground(card(bg, stroke, radius));
+        return l;
+    }
+
+    private GradientDrawable card(int bg, int stroke, int radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setColor(bg);
+        d.setCornerRadius(dp(radius));
+        if (stroke != Color.TRANSPARENT) d.setStroke(1, stroke);
+        return d;
+    }
+
+    private GradientDrawable dot(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        return d;
+    }
+
+    private void addRow(LinearLayout parent, String text, String hint, int hintColor, View.OnClickListener click) {
+        addRow(parent, label(text, 13, TEXT, false), hint, hintColor, click);
+    }
+
+    private void addRow(LinearLayout parent, TextView text, String hint, int hintColor, View.OnClickListener click) {
+        LinearLayout r = row(this);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(14), 0, dp(14));
+        r.addView(text);
+        TextView h = label(hint, 13, hintColor, false);
+        h.setGravity(Gravity.RIGHT);
+        r.addView(h, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        r.setOnClickListener(click);
+        parent.addView(r);
+    }
+
+    private void addRow(LinearLayout parent, TextView text, TextView hint, View.OnClickListener click) {
+        LinearLayout r = row(this);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(14), 0, dp(14));
+        r.addView(text);
+        r.addView(hint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        r.setOnClickListener(click);
+        parent.addView(r);
+    }
+
+    private void divider(LinearLayout parent) {
+        View v = new View(this);
+        v.setBackgroundColor(BORDER);
+        parent.addView(v, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+    }
+
+    private void space(LinearLayout parent, int d) {
+        View v = new View(this);
+        parent.addView(v, lp(1, dp(d)));
+    }
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
 }
