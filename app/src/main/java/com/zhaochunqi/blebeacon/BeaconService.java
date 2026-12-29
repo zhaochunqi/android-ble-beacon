@@ -366,53 +366,30 @@ public class BeaconService extends Service {
                     .addManufacturerData(0x004C, iBeaconPayload())
                     .build();
 
-            // The iBeacon manufacturer data fills the 31-byte legacy advertising packet, so the
-            // device name can only travel in the SCAN RESPONSE. That needs startAdvertisingSet
-            // (API 26+). Legacy startAdvertising() has no scan-response argument and would fail
-            // with DATA_TOO_LARGE, which is why earlier versions showed no name at all.
-            if (Build.VERSION.SDK_INT >= 26) {
-                AdvertisingSetParameters params = new AdvertisingSetParameters.Builder()
-                        .setLegacyMode(true)
+            // The iBeacon manufacturer data fills the 31-byte legacy packet, so the custom name
+            // travels as service data 0xBEA1. Try three paths in order:
+            //  1) extended advertising: iBeacon + name in one >31-byte packet (no scan response)
+            //  2) legacy advertising + scan response carrying the name
+            //  3) legacy iBeacon only (guarantees the lock signal even if name is unavailable)
+            if (Build.VERSION.SDK_INT >= 26 && adapter.isLeExtendedAdvertisingSupported()) {
+                AdvertiseData all = new AdvertiseData.Builder()
+                        .setIncludeDeviceName(false)
+                        .setIncludeTxPowerLevel(false)
+                        .addManufacturerData(0x004C, iBeaconPayload())
+                        .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
+                        .build();
+                AdvertisingSetParameters ext = new AdvertisingSetParameters.Builder()
+                        .setLegacyMode(false)
                         .setConnectable(false)
-                        .setScannable(true)
+                        .setScannable(false)
                         .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
                         .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
                         .build();
-                AdvertiseData scanResponse = new AdvertiseData.Builder()
-                        .setIncludeDeviceName(false)
-                        .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
-                        .build();
-                setCallback = new AdvertisingSetCallback() {
-                    @Override
-                    public void onAdvertisingSetStarted(AdvertisingSet set, int txPower, int status) {
-                        if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
-                            currentSet = set;
-                            advertising = true;
-                            lastAdvertisedName = name;
-                            lastStartAttemptMs = 0L;
-                            lastError = null;
-                            Log.i(TAG, "advertising started (set), uuid=" + BEACON_UUID + ", name=" + name);
-                        } else {
-                            advertising = false;
-                            lastStartAttemptMs = 0L;
-                            Log.w(TAG, "advertise set failed status=" + status + ", falling back to legacy");
-                            cleanupSet();
-                            startLegacyAdvertising(false);
-                        }
-                    }
-
-                    @Override
-                    public void onAdvertisingSetStopped(AdvertisingSet set) {
-                        if (currentSet == set) currentSet = null;
-                    }
-                };
-                try {
-                    advertiser.startAdvertisingSet(params, data, scanResponse, null, null, setCallback);
-                    return;
-                } catch (Exception e) {
-                    Log.w(TAG, "startAdvertisingSet unavailable: " + e);
-                    cleanupSet();
-                }
+                if (startSetAdvertising(ext, all, null, name, 2)) return;
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                startLegacySet(name);
+                return;
             }
             startLegacyAdvertising(false);
         } catch (SecurityException e) {
@@ -425,6 +402,69 @@ public class BeaconService extends Service {
     private void cleanupSet() {
         setCallback = null;
         currentSet = null;
+    }
+
+    private void startLegacySet(String name) {
+        AdvertiseData data = new AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .setIncludeTxPowerLevel(false)
+                .addManufacturerData(0x004C, iBeaconPayload())
+                .build();
+        AdvertisingSetParameters legacy = new AdvertisingSetParameters.Builder()
+                .setLegacyMode(true)
+                .setConnectable(false)
+                .setScannable(true)
+                .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+                .build();
+        AdvertiseData scanResponse = new AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
+                .build();
+        if (!startSetAdvertising(legacy, data, scanResponse, name, 1)) {
+            startLegacyAdvertising(false);
+        }
+    }
+
+    /** Returns true if the start request was submitted; false if the API rejected it. */
+    private boolean startSetAdvertising(AdvertisingSetParameters params, AdvertiseData adv,
+                                        AdvertiseData scanResponse, final String name, final int mode) {
+        try {
+            setCallback = new AdvertisingSetCallback() {
+                @Override
+                public void onAdvertisingSetStarted(AdvertisingSet set, int txPower, int status) {
+                    if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                        currentSet = set;
+                        advertising = true;
+                        lastAdvertisedName = name;
+                        lastStartAttemptMs = 0L;
+                        lastError = null;
+                        Log.i(TAG, "advertising started (mode=" + mode + "), uuid=" + BEACON_UUID + ", name=" + name);
+                    } else {
+                        advertising = false;
+                        lastStartAttemptMs = 0L;
+                        Log.w(TAG, "advertise set failed mode=" + mode + " status=" + status);
+                        cleanupSet();
+                        if (mode == 2) {
+                            startLegacySet(name);
+                        } else {
+                            startLegacyAdvertising(false);
+                        }
+                    }
+                }
+
+                @Override
+                public void onAdvertisingSetStopped(AdvertisingSet set) {
+                    if (currentSet == set) currentSet = null;
+                }
+            };
+            advertiser.startAdvertisingSet(params, adv, scanResponse, null, null, setCallback);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "startAdvertisingSet failed mode=" + mode + ": " + e);
+            cleanupSet();
+            return false;
+        }
     }
 
     /** Legacy single-packet advertising (no scan response). Name only if it fits. */
