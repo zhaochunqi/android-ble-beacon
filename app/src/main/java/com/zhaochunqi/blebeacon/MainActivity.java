@@ -53,8 +53,12 @@ public class MainActivity extends Activity {
     private TextView batteryHint;
     private TextView updateHint;
     private TextView nameHint;
+    private TextView mfgText;
     private View statusDot;
     private Button primary;
+    private Button lockButton;
+    private boolean afterPermissionLockPulse = false;
+    private long optimisticLockPulseUntilMs = 0L;
     private LinearLayout details;
     private TextView expandHint;
 
@@ -64,7 +68,7 @@ public class MainActivity extends Activity {
     private final Runnable uiRefreshRunnable = new Runnable() {
         @Override public void run() {
             refresh();
-            uiHandler.postDelayed(this, 2000);
+            uiHandler.postDelayed(this, BeaconService.isLockPulseActive() ? 500 : 2000);
         }
     };
 
@@ -89,8 +93,17 @@ public class MainActivity extends Activity {
     };
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("afterPermissionLockPulse", afterPermissionLockPulse);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            afterPermissionLockPulse = savedInstanceState.getBoolean("afterPermissionLockPulse", false);
+        }
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
 
@@ -139,6 +152,18 @@ public class MainActivity extends Activity {
         primary.setBackground(card(ACCENT, Color.TRANSPARENT, 12));
         primary.setOnClickListener(v -> onToggle());
         hero.addView(primary, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+        lockButton = new Button(this);
+        lockButton.setText("立即锁屏 Mac");
+        lockButton.setTextSize(14);
+        lockButton.setTextColor(TEXT);
+        lockButton.setBackground(card(BORDER, Color.TRANSPARENT, 12));
+        lockButton.setOnClickListener(v -> onLockNow());
+        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        lockLp.topMargin = dp(10);
+        hero.addView(lockButton, lockLp);
+
         batteryStatus = label("", 11, MUTED, false);
         batteryStatus.setPadding(dp(4), dp(10), dp(4), 0);
         hero.addView(batteryStatus);
@@ -178,6 +203,10 @@ public class MainActivity extends Activity {
         space(details, 10);
         details.addView(label("iBeacon UUID", 11, MUTED, true));
         details.addView(mono(BeaconService.BEACON_UUID, 12, TEXT));
+        space(details, 10);
+        details.addView(label("当前广播数据（mfg）", 11, MUTED, true));
+        mfgText = mono(BeaconService.manufacturerDataHex(this), 10, TEXT);
+        details.addView(mfgText);
         Button copy = new Button(this);
         copy.setText("复制 mfgPrefix");
         copy.setTextSize(12);
@@ -270,6 +299,15 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
+    private boolean isBluetoothReady() {
+        BluetoothManager bm = getSystemService(BluetoothManager.class);
+        if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
+            Toast.makeText(this, "蓝牙未开启", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        return true;
+    }
+
     private void onToggle() {
         if (BeaconService.running) {
             BeaconService.stop(this);
@@ -277,15 +315,32 @@ public class MainActivity extends Activity {
             new android.os.Handler().postDelayed(this::refresh, 400);
             return;
         }
+        afterPermissionLockPulse = false;
         if (!ensurePermissions()) return;
-        BluetoothManager bm = getSystemService(BluetoothManager.class);
-        if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
-            Toast.makeText(this, "蓝牙未开启", Toast.LENGTH_SHORT).show();
-            return;
-        }
+        if (!isBluetoothReady()) return;
         BeaconService.start(this);
         BeaconService.setRunningPreference(this, true);
         new android.os.Handler().postDelayed(this::refresh, 800);
+    }
+
+    private void onLockNow() {
+        if (BeaconService.isLockPulseActive()
+                || optimisticLockPulseUntilMs > System.currentTimeMillis()) return;
+        afterPermissionLockPulse = true;
+        if (!ensurePermissions()) return;
+        if (!isBluetoothReady()) return;
+        sendLockPulse();
+    }
+
+    private void sendLockPulse() {
+        // Optimistically block double taps until the service publishes its pulse deadline.
+        optimisticLockPulseUntilMs = System.currentTimeMillis() + BeaconService.LOCK_PULSE_DURATION_MS;
+        lockButton.setEnabled(false);
+        BeaconService.startLockPulse(this);
+        refresh();
+        uiHandler.removeCallbacks(uiRefreshRunnable);
+        uiHandler.postDelayed(uiRefreshRunnable, 500);
+        Toast.makeText(this, "已发送锁屏信号", Toast.LENGTH_SHORT).show();
     }
 
     private boolean isIgnoringBatteryOptimizations() {
@@ -312,10 +367,25 @@ public class MainActivity extends Activity {
         statusDot.setBackground(dot(on ? ACCENT : DIM));
         primary.setText(on ? "停止广播" : "开始广播");
         String err = BeaconService.lastError;
-        subtitleText.setText(on
-                ? (err == null ? "iBeacon · 锁屏后持续运行" : "错误：" + err)
-                : "iBeacon · 点击开始后常驻广播");
+        long pulseLeft = BeaconService.lockPulseRemainingMs();
+        if (pulseLeft <= 0 && optimisticLockPulseUntilMs > System.currentTimeMillis()) {
+            pulseLeft = optimisticLockPulseUntilMs - System.currentTimeMillis();
+        }
+        if (BeaconService.isLockPulseActive()) optimisticLockPulseUntilMs = 0L;
+        boolean pulsing = pulseLeft > 0;
+        if (pulsing) {
+            long secs = (pulseLeft + 999L) / 1000L;
+            subtitleText.setText("已发送锁屏信号，" + secs + " 秒后恢复");
+        } else {
+            subtitleText.setText(on
+                    ? (err == null ? "iBeacon · 锁屏后持续运行" : "错误：" + err)
+                    : "iBeacon · 点击开始后常驻广播");
+        }
+        lockButton.setEnabled(!pulsing);
+        lockButton.setText(pulsing ? "锁屏信号已发送…" : "立即锁屏 Mac");
+        lockButton.setTextColor(pulsing ? MUTED : TEXT);
         nameHint.setText(BeaconService.advertisedName(this) + " ›");
+        if (mfgText != null) mfgText.setText(BeaconService.manufacturerDataHex(this));
         boolean exempt = isIgnoringBatteryOptimizations();
         batteryHint.setText(exempt ? "已豁免 ›" : "去设置 ›");
         batteryHint.setTextColor(exempt ? OK : WARN);
@@ -408,7 +478,14 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_PERMS) return;
         for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) {
+            afterPermissionLockPulse = false;
             Toast.makeText(this, "需要蓝牙与通知权限才能广播", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (afterPermissionLockPulse) {
+            afterPermissionLockPulse = false;
+            if (!isBluetoothReady()) return;
+            sendLockPulse();
             return;
         }
         onToggle();

@@ -53,13 +53,21 @@ public class BeaconService extends Service {
     static final String ACTION_START = "com.zhaochunqi.blebeacon.START";
     static final String ACTION_STOP = "com.zhaochunqi.blebeacon.STOP";
     static final String ACTION_RESTART = "com.zhaochunqi.blebeacon.RESTART";
+    static final String ACTION_LOCK_PULSE = "com.zhaochunqi.blebeacon.LOCK_PULSE";
 
     // Fixed iBeacon identity. The Mac side matches manufacturer data prefix
     // "4c000215" + this UUID (32 hex chars, no dashes).
     static final String BEACON_UUID = "7a1c3e5f-9b2d-4c6e-8f01-23a4b5c6d7e8";
     static final int MAJOR = 1;
-    static final int MINOR = 1;
     static final int TX_POWER = -59; // dBm at 1 m, written as a signed byte into the payload
+
+    // iBeacon minor values (fixed protocol; the Mac side treats any other value as auto):
+    //   1 = auto (distance-based, default/backward compatible)
+    //   3 = lock pulse (advertised for 10 s when the user taps "立即锁屏 Mac")
+    // Any other value, including the retired 2 ("near"), is treated as auto.
+    static final int MINOR_AUTO = 1;
+    static final int MINOR_LOCK_PULSE = 3;
+    static final long LOCK_PULSE_DURATION_MS = 10000L;
     // Service-data UUID carrying the advertised name in the scan response. setIncludeDeviceName()
     // always sends the system Bluetooth name, so a custom name has to travel as data instead.
     static final UUID NAME_SERVICE_UUID = UUID.fromString("0000bea1-0000-1000-8000-00805f9b34fb");
@@ -68,6 +76,7 @@ public class BeaconService extends Service {
     static volatile boolean advertising = false;
     static volatile String lastError = null;
     static volatile long lastWatchdogRecoveryMs = 0L;
+    static volatile long lockPulseUntilMs = 0L;
 
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback callback;
@@ -77,6 +86,8 @@ public class BeaconService extends Service {
     private long lastBtOffLogMs = 0L;
     private int watchdogTicks = 0;
     private String lastAdvertisedName = "";
+    private int lastAdvertisedMinor = 0;
+    private boolean pulseStopAfter = false;
     private final Handler monitorHandler = new Handler(Looper.getMainLooper());
 
     private final Runnable retryRunnable = new Runnable() {
@@ -95,6 +106,27 @@ public class BeaconService extends Service {
         }
     };
 
+    private final Runnable pulseEndRunnable = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long left = lockPulseUntilMs - System.currentTimeMillis();
+            if (left > 0) {
+                monitorHandler.postDelayed(this, left);
+                return;
+            }
+            lockPulseUntilMs = 0L;
+            if (pulseStopAfter) {
+                pulseStopAfter = false;
+                Log.i(TAG, "lock pulse ended, restoring stopped state");
+                shutdown();
+                return;
+            }
+            Log.i(TAG, "lock pulse ended, restoring auto minor " + MINOR_AUTO);
+            stopAdvertising();
+            startAdvertising();
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -110,31 +142,58 @@ public class BeaconService extends Service {
             }
             startAdvertising();
             startMonitors();
+            if (isLockPulseActive()) schedulePulseEnd();
         }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // START_STICKY restarts deliver a null intent; treat it as START.
+        // START_STICKY restarts deliver a null intent. Only resume a persisted broadcast; a
+        // lock pulse started from the stopped state must not become a permanent auto broadcast.
+        if (intent == null && !isRunningPreference(this)) {
+            return START_NOT_STICKY;
+        }
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)) {
             shutdown();
             return START_NOT_STICKY;
         }
 
-        setRunningPreference(this, true);
+        final boolean lockPulse = ACTION_LOCK_PULSE.equals(action);
+        final boolean pulseAlreadyActive = lockPulse && isLockPulseActive();
+        if (lockPulse && !pulseAlreadyActive) {
+            // Only send the pulse, then restore whatever the user's broadcast state was.
+            // A duplicate ACTION_LOCK_PULSE must not overwrite pulseStopAfter or extend the deadline.
+            boolean wasRunning = running || isRunningPreference(this);
+            pulseStopAfter = !wasRunning;
+            lockPulseUntilMs = System.currentTimeMillis() + LOCK_PULSE_DURATION_MS;
+        }
+
+        if (!pulseStopAfter) setRunningPreference(this, true);
         running = true;
         try {
             startInForeground();
         } catch (Exception e) {
             fail("foreground start failed: " + e);
         }
-        if (ACTION_RESTART.equals(action) || (!advertising && !startPending())) {
+        if (lockPulse) {
+            if (!pulseAlreadyActive) {
+                Log.i(TAG, "lock pulse started: advertising minor " + MINOR_LOCK_PULSE
+                        + " for " + LOCK_PULSE_DURATION_MS + " ms");
+            }
+            if (lastAdvertisedMinor != effectiveMinor() || (!advertising && !startPending())) {
+                stopAdvertising();
+                startAdvertising();
+            }
+            schedulePulseEnd();
+        } else if (ACTION_RESTART.equals(action) || (!advertising && !startPending())) {
             stopAdvertising();
             startAdvertising();
+        } else if (isLockPulseActive()) {
+            schedulePulseEnd();
         }
         startMonitors();
-        return START_STICKY;
+        return (lockPulse && pulseStopAfter) ? START_NOT_STICKY : START_STICKY;
     }
 
     @Override
@@ -142,6 +201,8 @@ public class BeaconService extends Service {
         stopMonitors();
         stopAdvertising();
         running = false;
+        lockPulseUntilMs = 0L;
+        pulseStopAfter = false;
         super.onDestroy();
     }
 
@@ -172,6 +233,13 @@ public class BeaconService extends Service {
     private void stopMonitors() {
         monitorHandler.removeCallbacks(retryRunnable);
         monitorHandler.removeCallbacks(watchdogRunnable);
+        monitorHandler.removeCallbacks(pulseEndRunnable);
+    }
+
+    private void schedulePulseEnd() {
+        monitorHandler.removeCallbacks(pulseEndRunnable);
+        long left = lockPulseUntilMs - System.currentTimeMillis();
+        monitorHandler.postDelayed(pulseEndRunnable, Math.max(0L, left));
     }
 
     // --- notification ---
@@ -229,8 +297,10 @@ public class BeaconService extends Service {
         // response carries the new name (the controller caches it at startAdvertising time).
         if (advertising) {
             String want = advertisedName(this);
-            if (!want.equals(lastAdvertisedName)) {
-                Log.i(TAG, "name changed: " + lastAdvertisedName + " -> " + want + ", restarting");
+            int wantMinor = effectiveMinor();
+            if (!want.equals(lastAdvertisedName) || wantMinor != lastAdvertisedMinor) {
+                Log.i(TAG, "advertise data changed: name " + lastAdvertisedName + " -> " + want
+                        + ", minor " + lastAdvertisedMinor + " -> " + wantMinor + ", restarting");
                 watchdogTicks = 0;
                 stopAdvertising();
                 startAdvertising();
@@ -339,6 +409,32 @@ public class BeaconService extends Service {
         return c.isEmpty() ? defaultDeviceName(ctx) : c;
     }
 
+    /** Minor currently being advertised: lock pulse if active, otherwise auto. */
+    private static int effectiveMinor() {
+        return isLockPulseActive() ? MINOR_LOCK_PULSE : MINOR_AUTO;
+    }
+
+    static boolean isLockPulseActive() {
+        return lockPulseUntilMs > System.currentTimeMillis();
+    }
+
+    /** Milliseconds left in the lock pulse, or 0 when no pulse is active. */
+    static long lockPulseRemainingMs() {
+        long left = lockPulseUntilMs - System.currentTimeMillis();
+        return left > 0 ? left : 0L;
+    }
+
+    /** Full manufacturer data hex (company 0x004C little-endian + iBeacon payload). */
+    static String manufacturerDataHex(Context ctx) {
+        byte[] payload = iBeaconPayload(effectiveMinor());
+        StringBuilder sb = new StringBuilder(2 + payload.length * 2);
+        sb.append("4c00");
+        for (byte b : payload) {
+            sb.append(String.format("%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
     private void startAdvertising() {
         lastError = null;
         lastStartAttemptMs = System.currentTimeMillis();
@@ -360,10 +456,11 @@ public class BeaconService extends Service {
             }
 
             final String name = advertisedName(this);
+            final int minor = effectiveMinor();
             AdvertiseData data = new AdvertiseData.Builder()
                     .setIncludeDeviceName(false)
                     .setIncludeTxPowerLevel(false)
-                    .addManufacturerData(0x004C, iBeaconPayload())
+                    .addManufacturerData(0x004C, iBeaconPayload(minor))
                     .build();
 
             // The iBeacon manufacturer data fills the 31-byte legacy packet, so the custom name
@@ -375,7 +472,7 @@ public class BeaconService extends Service {
                 AdvertiseData all = new AdvertiseData.Builder()
                         .setIncludeDeviceName(false)
                         .setIncludeTxPowerLevel(false)
-                        .addManufacturerData(0x004C, iBeaconPayload())
+                        .addManufacturerData(0x004C, iBeaconPayload(minor))
                         .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
                         .build();
                 AdvertisingSetParameters ext = new AdvertisingSetParameters.Builder()
@@ -385,13 +482,13 @@ public class BeaconService extends Service {
                         .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
                         .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
                         .build();
-                if (startSetAdvertising(ext, all, null, name, 2)) return;
+                if (startSetAdvertising(ext, all, null, name, minor, 2)) return;
             }
             if (Build.VERSION.SDK_INT >= 26) {
-                startLegacySet(name);
+                startLegacySet(name, minor);
                 return;
             }
-            startLegacyAdvertising(false);
+            startLegacyAdvertising(false, minor);
         } catch (SecurityException e) {
             fail("Bluetooth permission denied: " + e.getMessage());
         } catch (Exception e) {
@@ -404,11 +501,11 @@ public class BeaconService extends Service {
         currentSet = null;
     }
 
-    private void startLegacySet(String name) {
+    private void startLegacySet(String name, int minor) {
         AdvertiseData data = new AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
                 .setIncludeTxPowerLevel(false)
-                .addManufacturerData(0x004C, iBeaconPayload())
+                .addManufacturerData(0x004C, iBeaconPayload(minor))
                 .build();
         AdvertisingSetParameters legacy = new AdvertisingSetParameters.Builder()
                 .setLegacyMode(true)
@@ -421,14 +518,14 @@ public class BeaconService extends Service {
                 .setIncludeDeviceName(false)
                 .addServiceData(new ParcelUuid(NAME_SERVICE_UUID), truncateUtf8(name, 27))
                 .build();
-        if (!startSetAdvertising(legacy, data, scanResponse, name, 1)) {
-            startLegacyAdvertising(false);
+        if (!startSetAdvertising(legacy, data, scanResponse, name, minor, 1)) {
+            startLegacyAdvertising(false, minor);
         }
     }
 
     /** Returns true if the start request was submitted; false if the API rejected it. */
     private boolean startSetAdvertising(AdvertisingSetParameters params, AdvertiseData adv,
-                                        AdvertiseData scanResponse, final String name, final int mode) {
+                                        AdvertiseData scanResponse, final String name, final int minor, final int mode) {
         try {
             setCallback = new AdvertisingSetCallback() {
                 @Override
@@ -437,18 +534,20 @@ public class BeaconService extends Service {
                         currentSet = set;
                         advertising = true;
                         lastAdvertisedName = name;
+                        lastAdvertisedMinor = minor;
                         lastStartAttemptMs = 0L;
                         lastError = null;
-                        Log.i(TAG, "advertising started (mode=" + mode + "), uuid=" + BEACON_UUID + ", name=" + name);
+                        Log.i(TAG, "advertising started (mode=" + mode + "), uuid=" + BEACON_UUID
+                                + ", minor=" + minor + ", name=" + name);
                     } else {
                         advertising = false;
                         lastStartAttemptMs = 0L;
                         Log.w(TAG, "advertise set failed mode=" + mode + " status=" + status);
                         cleanupSet();
                         if (mode == 2) {
-                            startLegacySet(name);
+                            startLegacySet(name, minor);
                         } else {
-                            startLegacyAdvertising(false);
+                            startLegacyAdvertising(false, minor);
                         }
                     }
                 }
@@ -468,7 +567,7 @@ public class BeaconService extends Service {
     }
 
     /** Legacy single-packet advertising (no scan response). Name only if it fits. */
-    private void startLegacyAdvertising(boolean includeName) {
+    private void startLegacyAdvertising(boolean includeName, int minor) {
         try {
             AdvertiseSettings settings = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -480,16 +579,18 @@ public class BeaconService extends Service {
             AdvertiseData data = new AdvertiseData.Builder()
                     .setIncludeDeviceName(withName)
                     .setIncludeTxPowerLevel(false)
-                    .addManufacturerData(0x004C, iBeaconPayload())
+                    .addManufacturerData(0x004C, iBeaconPayload(minor))
                     .build();
             callback = new AdvertiseCallback() {
                 @Override
                 public void onStartSuccess(AdvertiseSettings s) {
                     advertising = true;
                     lastAdvertisedName = advertisedName(BeaconService.this);
+                    lastAdvertisedMinor = minor;
                     lastStartAttemptMs = 0L;
                     lastError = null;
-                    Log.i(TAG, "advertising started (legacy), uuid=" + BEACON_UUID + ", name=" + (withName ? advertisedName(BeaconService.this) : "(off)"));
+                    Log.i(TAG, "advertising started (legacy), uuid=" + BEACON_UUID
+                            + ", minor=" + minor + ", name=" + (withName ? advertisedName(BeaconService.this) : "(off)"));
                 }
 
                 @Override
@@ -498,7 +599,7 @@ public class BeaconService extends Service {
                     lastStartAttemptMs = 0L;
                     if (withName && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE) {
                         Log.w(TAG, "advertise with name too large (code " + errorCode + "), retrying without name");
-                        startLegacyAdvertising(false);
+                        startLegacyAdvertising(false, minor);
                         return;
                     }
                     fail("advertise failed: code " + errorCode);
@@ -543,7 +644,7 @@ public class BeaconService extends Service {
     }
 
     /** iBeacon manufacturer data: 02 15 + UUID(16) + major(2) + minor(2) + tx power(1). */
-    private static byte[] iBeaconPayload() {
+    private static byte[] iBeaconPayload(int minor) {
         UUID u = UUID.fromString(BEACON_UUID);
         ByteBuffer b = ByteBuffer.allocate(23);
         b.put((byte) 0x02);
@@ -551,7 +652,7 @@ public class BeaconService extends Service {
         b.putLong(u.getMostSignificantBits());
         b.putLong(u.getLeastSignificantBits());
         b.putShort((short) MAJOR);
-        b.putShort((short) MINOR);
+        b.putShort((short) minor);
         b.put((byte) TX_POWER);
         return b.array();
     }
@@ -567,6 +668,8 @@ public class BeaconService extends Service {
         stopMonitors();
         stopAdvertising();
         running = false;
+        lockPulseUntilMs = 0L;
+        pulseStopAfter = false;
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -595,5 +698,15 @@ public class BeaconService extends Service {
 
     static void stop(Context ctx) {
         ctx.startService(new Intent(ctx, BeaconService.class).setAction(ACTION_STOP));
+    }
+
+    /** One-shot lock signal: advertise minor 3 for 10 s, then restore auto (or stopped state). */
+    static void startLockPulse(Context ctx) {
+        Intent i = new Intent(ctx, BeaconService.class).setAction(ACTION_LOCK_PULSE);
+        if (Build.VERSION.SDK_INT >= 26) {
+            ctx.startForegroundService(i);
+        } else {
+            ctx.startService(i);
+        }
     }
 }

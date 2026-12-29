@@ -11,10 +11,15 @@ vendor broadcast when the screen has been off for a while).
 
 - iBeacon manufacturer data (Apple company id 0x004C): `02 15` + UUID + major + minor + tx power
 - UUID: `7a1c3e5f-9b2d-4c6e-8f01-23a4b5c6d7e8` (fixed, `BeaconService.BEACON_UUID`)
-- major 1, minor 1, tx power -59 dBm
-- So the full manufacturer data is
-  `4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e800010001c5`
-  (Mac side matcher: `mfgPrefix = 4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e8`)
+- major 1, tx power -59 dBm (`0xC5`)
+- minor encodes the signal (the phone only has "lock Mac now"; it never forces "unlocked"):
+  - `1` → auto（按距离，default/backward compatible）
+  - `3` → lock pulse（点击「立即锁屏 Mac」后广播 10 秒，然后恢复 `1`）
+  - any other value, including reserved `2` → treated as auto by the Mac side
+- So the full manufacturer data is `4c000215` + UUID + `0001` + minor + `c5`, where minor is:
+  - auto (default): `4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e800010001c5`
+  - lock pulse (10 s): `4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e800010003c5`
+  (Mac side matcher prefix stays `4c0002157a1c3e5f9b2d4c6e8f0123a4b5c6d7e8`)
 
 ## Build
 
@@ -37,6 +42,11 @@ Or copy `build/ble-beacon-debug.apk` to the phone and open it (allow install fro
 ## Use
 
 1. Open **BLE Beacon**, tap **开始广播**, grant Bluetooth + notification permissions.
+   Tap **立即锁屏 Mac** to send a one-shot lock pulse: the iBeacon minor switches to `3`
+   immediately for 10 seconds, the screen shows a countdown ("已发送锁屏信号，N 秒后恢复"),
+   then advertising returns to minor `1` (auto). If broadcasting was stopped, the pulse only
+   advertises minor `3` for those 10 seconds and then returns to the stopped state (it does not
+   start permanent broadcasting).
 2. Tap **电池优化白名单** in the app to request the battery-optimization exemption directly
    (or fall back to the system settings list). The status line under the main button shows whether
    the exemption is currently granted. On ColorOS/OxygenOS also:
