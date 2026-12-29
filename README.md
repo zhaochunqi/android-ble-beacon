@@ -43,9 +43,9 @@ Or copy `build/ble-beacon-debug.apk` to the phone and open it (allow install fro
 
 1. Open **BLE Beacon**, tap **开始广播**, grant Bluetooth + notification permissions.
    Tap **立即锁屏 Mac** to send a one-shot lock pulse: the iBeacon minor switches to `3`
-   immediately for 30 seconds at HIGH TX power (so it still gets through at weak signal), the
-   screen shows a countdown ("已发送锁屏信号，N 秒后恢复"), then advertising returns to minor `1`
-   (auto). If broadcasting was stopped, the pulse only advertises minor `3` for those 30 seconds
+   immediately for 30 seconds at the same MEDIUM TX power as normal auto mode (so RSSI measured
+   during calibration is not distorted), the screen shows a countdown ("已发送锁屏信号，N 秒后恢复"),
+   then advertising returns to minor `1` (auto). If broadcasting was stopped, the pulse only advertises minor `3` for those 30 seconds
    and then returns to the stopped state (it does not start permanent broadcasting).
 2. Tap **电池优化白名单** in the app to request the battery-optimization exemption directly
    (or fall back to the system settings list). The status line under the main button shows whether
