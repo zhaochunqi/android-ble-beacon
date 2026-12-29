@@ -63,11 +63,11 @@ public class BeaconService extends Service {
 
     // iBeacon minor values (fixed protocol; the Mac side treats any other value as auto):
     //   1 = auto (distance-based, default/backward compatible)
-    //   3 = lock pulse (advertised for 10 s when the user taps "立即锁屏 Mac")
+    //   3 = lock pulse (advertised for 30 s at HIGH tx power when the user taps "立即锁屏 Mac")
     // Any other value, including the retired 2 ("near"), is treated as auto.
     static final int MINOR_AUTO = 1;
     static final int MINOR_LOCK_PULSE = 3;
-    static final long LOCK_PULSE_DURATION_MS = 10000L;
+    static final long LOCK_PULSE_DURATION_MS = 30000L;
     // Service-data UUID carrying the advertised name in the scan response. setIncludeDeviceName()
     // always sends the system Bluetooth name, so a custom name has to travel as data instead.
     static final UUID NAME_SERVICE_UUID = UUID.fromString("0000bea1-0000-1000-8000-00805f9b34fb");
@@ -480,7 +480,9 @@ public class BeaconService extends Service {
                         .setConnectable(false)
                         .setScannable(false)
                         .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
-                        .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+                        .setTxPowerLevel(minor == MINOR_LOCK_PULSE
+                                ? AdvertisingSetParameters.TX_POWER_HIGH
+                                : AdvertisingSetParameters.TX_POWER_MEDIUM)
                         .build();
                 if (startSetAdvertising(ext, all, null, name, minor, 2)) return;
             }
@@ -512,7 +514,9 @@ public class BeaconService extends Service {
                 .setConnectable(false)
                 .setScannable(true)
                 .setInterval(AdvertisingSetParameters.INTERVAL_MIN)
-                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+                .setTxPowerLevel(minor == MINOR_LOCK_PULSE
+                        ? AdvertisingSetParameters.TX_POWER_HIGH
+                        : AdvertisingSetParameters.TX_POWER_MEDIUM)
                 .build();
         AdvertiseData scanResponse = new AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
@@ -571,7 +575,9 @@ public class BeaconService extends Service {
         try {
             AdvertiseSettings settings = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setTxPowerLevel(minor == MINOR_LOCK_PULSE
+                            ? AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+                            : AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
                     .setConnectable(false)
                     .setTimeout(0)
                     .build();
